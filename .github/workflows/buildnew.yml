@@ -1,0 +1,99 @@
+name: Build Oxide Launcher for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "**"
+      - ".github/workflows/build-oxide-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Localizar o projeto Oxide
+        id: project
+        shell: pwsh
+        run: |
+          $candidates = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter "Cargo.toml" -File -Recurse |
+            Where-Object {
+              $dir = $_.Directory.FullName
+              (Test-Path (Join-Path $dir "crates\horizon-client\Cargo.toml")) -and
+              (Test-Path (Join-Path $dir "launcher\Cargo.toml")) -and
+              (Test-Path (Join-Path $dir "packaging\windows\build-installer.ps1"))
+            }
+
+          if (-not $candidates -or $candidates.Count -eq 0) {
+            Write-Host "Arquivos Cargo.toml encontrados no repositório:"
+            Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter "Cargo.toml" -File -Recurse |
+              Select-Object -ExpandProperty FullName
+            throw "Não encontrei a raiz do Oxide. Ela precisa conter crates/horizon-client, launcher e packaging/windows/build-installer.ps1."
+          }
+
+          $root = $candidates[0].Directory.FullName
+          $relative = $root.Substring($env:GITHUB_WORKSPACE.Length).TrimStart('\','/')
+          if ([string]::IsNullOrWhiteSpace($relative)) { $relative = "." }
+          "path=$relative" >> $env:GITHUB_OUTPUT
+          Write-Host "Raiz do Oxide encontrada: $root"
+
+      - name: Instalar Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache do Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ${{ steps.project.outputs.path }} -> ${{ steps.project.outputs.path }}/target
+            ${{ steps.project.outputs.path }}/launcher -> ${{ steps.project.outputs.path }}/launcher/target
+
+      - name: Instalar Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Compilar e gerar instalador Oxide
+        shell: pwsh
+        env:
+          PROJECT_RELATIVE_PATH: ${{ steps.project.outputs.path }}
+        run: |
+          $projectRoot = if ($env:PROJECT_RELATIVE_PATH -eq ".") {
+            $env:GITHUB_WORKSPACE
+          } else {
+            Join-Path $env:GITHUB_WORKSPACE $env:PROJECT_RELATIVE_PATH
+          }
+
+          $buildScript = Join-Path $projectRoot "packaging\windows\build-installer.ps1"
+          if (-not (Test-Path $buildScript)) {
+            throw "Script de build não encontrado: $buildScript"
+          }
+
+          Set-Location $projectRoot
+          & $buildScript
+          if ($LASTEXITCODE -ne 0) {
+            throw "O script de build do Oxide terminou com erro."
+          }
+
+          $installer = Join-Path $projectRoot "dist\Oxide-Launcher-Setup-0.2.9-x64.exe"
+          if (-not (Test-Path $installer)) {
+            throw "Instalador não encontrado: $installer"
+          }
+          Write-Host "Instalador gerado:"
+          Get-Item $installer | Format-List FullName, Length
+
+      - name: Publicar instalador como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Oxide-Launcher-Windows-x64
+          path: ${{ steps.project.outputs.path }}/dist/Oxide-Launcher-Setup-0.2.9-x64.exe
+          if-no-files-found: error
+          retention-days: 14
