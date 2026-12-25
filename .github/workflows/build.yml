@@ -1,0 +1,125 @@
+name: Build Oxide Launcher for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "**"
+      - ".github/workflows/build-oxide-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Encontrar a pasta do projeto
+        id: project
+        shell: pwsh
+        run: |
+          if (Test-Path "minecraft-rust-edition-0.2.73\Cargo.toml") {
+            $project = "minecraft-rust-edition-0.2.73"
+          } elseif (Test-Path "Cargo.toml") {
+            $project = "."
+          } else {
+            throw "Não encontrei Cargo.toml na raiz nem em minecraft-rust-edition-0.2.73."
+          }
+          "path=$project" >> $env:GITHUB_OUTPUT
+          Write-Host "Projeto encontrado em: $project"
+
+      - name: Instalar Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache do Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ${{ steps.project.outputs.path }} -> ${{ steps.project.outputs.path }}/target
+
+      - name: Instalar Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Compilar o jogo Oxide
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.path }}
+          HORIZON_MSA_CLIENT_ID: ${{ vars.HORIZON_MSA_CLIENT_ID }}
+        run: |
+          Set-Location $env:PROJECT_DIR
+          cargo build --release --locked --target x86_64-pc-windows-msvc `
+            --manifest-path Cargo.toml `
+            -p horizon-client --bin horizon-client
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar horizon-client." }
+
+      - name: Preparar e compilar o launcher
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.path }}
+          HORIZON_MSA_CLIENT_ID: ${{ vars.HORIZON_MSA_CLIENT_ID }}
+        run: |
+          Set-Location $env:PROJECT_DIR
+          $targetDir = "target\x86_64-pc-windows-msvc\release"
+          $launcherDir = "launcher\target\release"
+          New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
+
+          if (-not (Test-Path "$targetDir\horizon-client.exe")) {
+            throw "horizon-client.exe não foi gerado."
+          }
+          Copy-Item "$targetDir\horizon-client.exe" "$launcherDir\horizon-client.exe" -Force
+
+          cargo build --release --locked --target x86_64-pc-windows-msvc `
+            --manifest-path launcher\Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao compilar oxide-launcher." }
+
+          $builtLauncher = "launcher\target\x86_64-pc-windows-msvc\release\oxide-launcher.exe"
+          if (-not (Test-Path $builtLauncher)) {
+            throw "oxide-launcher.exe não foi gerado no caminho esperado."
+          }
+          Copy-Item $builtLauncher "$launcherDir\oxide-launcher.exe" -Force
+
+      - name: Gerar instalador EXE
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.path }}
+        run: |
+          Set-Location $env:PROJECT_DIR
+          $isccCandidates = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) { throw "Inno Setup (ISCC.exe) não foi encontrado." }
+
+          & $iscc "packaging\windows\OxideLauncher.iss"
+          if ($LASTEXITCODE -ne 0) { throw "O Inno Setup falhou." }
+
+          $installer = "dist\Oxide-Launcher-Setup-0.2.10-x64.exe"
+          if (-not (Test-Path $installer)) {
+            throw "Instalador não encontrado: $installer"
+          }
+          Get-Item $installer | Format-List FullName, Length
+
+      - name: Publicar instalador como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Oxide-Launcher-0.2.10-Windows-x64
+          path: |
+            minecraft-rust-edition-0.2.73/dist/Oxide-Launcher-Setup-0.2.10-x64.exe
+            dist/Oxide-Launcher-Setup-0.2.10-x64.exe
+          if-no-files-found: error
+          retention-days: 14
